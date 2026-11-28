@@ -239,11 +239,11 @@ end
 
 CreateConVar("_outfitter_version", "0.13.20260801", FCVAR_NOTIFY)
 
-CreateConVar("outfitter_workshop_enabled", "0", FCVAR_ARCHIVE, "Make clients download and mount workshop addon 882463775")
+CreateConVar("outfitter_workshop_enabled", "0", FCVAR_ARCHIVE, "Make clients download and mount workshop addon 3847537889")
 local function ApplyOutfitterWorkshop()
 	if GetConVar("outfitter_workshop_enabled"):GetBool() then
-		resource.AddWorkshop("882463775")
-		dbgn(1, "outfitter_workshop_enabled=1, requiring workshop addon 882463775 for clients")
+		resource.AddWorkshop("3847537889")
+		dbgn(1, "outfitter_workshop_enabled=1, requiring workshop addon 3847537889 for clients")
 	else
 		resource.AddSingleFile "materials/icon64/outfitter.png"
 		-- linux gets stuck? resource.AddSingleFile "resource/localization/en/outfitter.properties"
