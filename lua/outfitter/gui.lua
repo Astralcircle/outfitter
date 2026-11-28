@@ -1511,13 +1511,13 @@ function PANEL:Init()
 	local had_max = self:GetCookie("pmax", "") == '1'
 
 	if had_max then
-		self:SetSize(640, 586)
+		self:SetSize(740, 490)
 	else
-		self:SetSize(377, 586)
+		self:SetSize(377, 490)
 	end
 
 	self.btnMaxim.DoClick = function()
-		self:SetSize(740, 586)
+		self:SetSize(740, 490)
 		self:SetCookie("pmax", '1')
 		had_max = true
 		self:CenterVertical()
@@ -1537,7 +1537,7 @@ function PANEL:Init()
 		end
 	end
 	self.btnMinim.DoClick = function()
-		self:SetSize(377, 586)
+		self:SetSize(377, 490)
 		self:CenterVertical()
 	end
 	self:SetDraggable(true)
