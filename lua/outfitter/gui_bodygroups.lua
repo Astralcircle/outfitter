@@ -110,7 +110,7 @@ function PANEL:AddOption(description, letter)
 
 	local pnl = vgui.CreateFromTable(radiobtn, self, 'radiolist')
 	pnl.n = n
-	pnl:SetDescription(description == "" and "disable" or description)
+	pnl:SetDescription(description == "" and Loc("outfitter_bg_disable") or description)
 	pnl:Dock(TOP)
 	pnl:DockMargin(2, 1, 2, 1)
 
@@ -211,7 +211,11 @@ function PANEL:CreatePanels()
 	r:SizeToContents()
 
 	for id, skindata in pairs(self.skins) do
-		r:AddOption(skindata[1][1], tostring(id - 1))
+		local skinname = skindata[1][1]
+		if not skinname or skinname == "" or skinname:lower() == "skin" then
+			skinname = Loc("outfitter_skin_n", id)
+		end
+		r:AddOption(skinname, tostring(id - 1))
 	end
 
 	r:SetChecked(LocalPlayer().outfitter_skin or 1)
@@ -237,7 +241,7 @@ function PANEL:CreatePanels()
 			if name ~= "" then
 				n = n + 1
 			end
-			local n, pnl = r:AddOption(name == "" and "disable" or name, name == "" and "" or n)
+			local n, pnl = r:AddOption(name == "" and Loc("outfitter_bg_disable") or name, name == "" and "" or n)
 		end
 
 		r:SetChecked((activeBodyGroups[part.name] or 0) + 1)
@@ -281,7 +285,7 @@ function GUIOpenBodyGroupOverlay(owner, mdl)
 	frame:SetSizable(false)
 	frame:SetScreenLock(true)
 	frame:SetDeleteOnClose(true)
-	frame:SetTitle("Bodygroup and skin selector")
+	frame:SetTitle(Loc("outfitter_bg_title"))
 	frame:ShowCloseButton(false)
 	frame:SetIcon('icon16/group_edit.png')
 	frame.pnlOwner = owner
@@ -332,9 +336,8 @@ function GUIOpenBodyGroupOverlay(owner, mdl)
 		warn:SetAutoStretchVertical(true)
 		warn:SetTextColor(Color(226, 85, 85))
 		warn:SetFont("BudgetLabel")
-		local msg =
-		"Changing skin might not work due to a GMod bug (need serverside playermodel with two or more skins)."
-		if _G.pac then msg = msg .. '\n NOTE: PAC entity part prevents changing skin, change in PAC instead.' end
+		local msg = Loc("outfitter_skin_tip")
+		if _G.pac then msg = msg .. "\n" .. Loc("outfitter_skin_pac") end
 		warn:SetText(msg)
 	end
 

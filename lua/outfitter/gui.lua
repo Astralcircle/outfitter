@@ -281,7 +281,7 @@ function GUIReviewDependencies(graph, dependency_manifest, cb)
 
 	local frame = vgui.Create('DFrame', nil, 'dependency selector')
 	frame:SetDeleteOnClose(true)
-	frame:SetTitle("Outfitter dependencies")
+	frame:SetTitle(Loc("outfitter_dep_title"))
 	frame:SetIcon('icon16/bricks.png')
 	frame:SetSize(math.min(ScrW() - 64, 720), math.min(ScrH() - 64, 560))
 	frame.Paint = paint_frame
@@ -398,11 +398,15 @@ function GUIReviewDependencies(graph, dependency_manifest, cb)
 		local maxsize = OutfitMaxSize()
 		local oversize = maxsize > 0.1 and size > maxsize
 
-		status:SetText(("%d selected, %s dependencies, %s with outfit, %s limit"):format(count,
-			string.NiceSize(dependency_size), string.NiceSize(size),
-			maxsize > 0.1 and string.NiceSize(maxsize) or "no"))
+		if maxsize > 0.1 then
+			status:SetText(Loc("outfitter_dep_status", count, string.NiceSize(dependency_size),
+				string.NiceSize(size), string.NiceSize(maxsize)))
+		else
+			status:SetText(Loc("outfitter_dep_status_nolimit", count, string.NiceSize(dependency_size),
+				string.NiceSize(size)))
+		end
 		status:SetTextColor(oversize and status_error_color or status_ok_color)
-		accept:SetText(oversize and "Increase limit and accept" or "Use selected dependencies")
+		accept:SetText(Loc(oversize and "outfitter_dep_accept_raise" or "outfitter_dep_accept"))
 	end
 
 	local seen = {}
@@ -429,12 +433,12 @@ function GUIReviewDependencies(graph, dependency_manifest, cb)
 		local check = row:Add("DCheckBoxLabel")
 		check:Dock(FILL)
 		check:DockMargin(math.max(0, depth - 1) * 16, 2, 4, 2)
-		local text = ("%s [%s] (%s)"):format(node.title or "Unknown workshop item", id, string.NiceSize(node.size))
+		local text = ("%s [%s] (%s)"):format(node.title or Loc("outfitter_dep_unknown"), id, string.NiceSize(node.size))
 		if node.error then
-			text = text .. " - unavailable: " .. node.error
+			text = text .. " - " .. Loc("outfitter_dep_unavailable", tostring(node.error))
 		end
 		check:SetText(text)
-		check:SetTooltip(node.error and ("Unavailable: " .. node.error) or ("Workshop " .. id))
+		check:SetTooltip(node.error and Loc("outfitter_dep_unavailable_tip", tostring(node.error)) or Loc("outfitter_dep_workshop_tip", id))
 		check:SetChecked(selected[id] and true or false)
 		check:SetEnabled(not node.error)
 		set_check_text_color(check, node.error and unavailable_color or text_color)
@@ -543,7 +547,7 @@ function PANEL:Init()
 						hidegui()
 						UIChoseHTTPGMA(url, true)
 					else
-						chat.AddText("#outfitter_warnlist")
+						chat.AddText(Loc("outfitter_warnlist"))
 						surface.PlaySound "common/warning.wav"
 					end
 				else
@@ -602,7 +606,7 @@ function PANEL:Init()
 			local dependency_manifest, err = coUIReviewDependencies(wsid, UIGetDependencyManifest())
 			if dependency_manifest == false then return end
 			if not dependency_manifest then
-				return UIError("Dependency review failed: " .. tostring(err))
+				return UIError(Loc("outfitter_err_depreview", tostring(err)))
 			end
 
 			UIApplyDependencyManifest(dependency_manifest)
@@ -654,7 +658,7 @@ function PANEL:Init()
 	sheet:AddSheet("#spawnmenu.utilities.settings", settingswrap, "icon16/cog.png")
 	local blocklistPanel = self:Add("DPanel")
 	self.blocklistPanel = blocklistPanel
-	sheet:AddSheet("#Blocklist", blocklistPanel, "icon16/stop.png")
+	sheet:AddSheet(Loc("outfitter_tab_blocklist"), blocklistPanel, "icon16/stop.png")
 	local infopanel = self:Add("EditablePanel")
 	self.infopanel = infopanel
 	infopanel.Think = function()
@@ -667,7 +671,7 @@ function PANEL:Init()
 		p:Dock(FILL)
 	end
 	infopanel:Dock(FILL)
-	sheet:AddSheet("#information", infopanel, "icon16/information.png")
+	sheet:AddSheet(Loc("outfitter_tab_info"), infopanel, "icon16/information.png")
 
 	local function AddS(itm, b)
 		local c = vgui.Create(itm, settingspnl, b)
@@ -916,7 +920,7 @@ function PANEL:Init()
 
 	local debug = AddS("DCheckBoxLabel")
 	debug:SetConVar(Tag .. "_dbg")
-	debug:SetText("#debug")
+	debug:SetText("#outfitter_debug")
 	debug:SetTooltip [[#outfitter_debugtip]]
 	debug:SizeToContents()
 
@@ -1341,9 +1345,9 @@ function PANEL:RefreshDependencyButton()
 
 		local has_dependencies = graph and graph.count > 0
 		button:SetEnabled(has_dependencies)
-		button:SetTooltip(has_dependencies and "Review the dependencies sent with this outfit" or
-			(graph and "This workshop outfit does not declare dependencies" or
-				("Could not read dependencies: " .. tostring(err))))
+		button:SetTooltip(has_dependencies and Loc("outfitter_review_deps") or
+			(graph and Loc("outfitter_deps_none") or
+				Loc("outfitter_deps_readfail", tostring(err))))
 	end)
 end
 
@@ -1381,7 +1385,7 @@ function PANEL:DoRefresh(trychoose_mdl)
 				self.lbl_chosen:SetText("#outfitter_badgma")
 			else
 				local size = hdrs and hdrs["Content-Length"] and tonumber(hdrs["Content-Length"])
-				self.lbl_chosen:SetText(("GMA HEAD OK (%s)"):format(size and string.NiceSize(size) or "Size Unknown!"))
+				self.lbl_chosen:SetText(Loc("outfitter_gma_headok", size and string.NiceSize(size) or Loc("outfitter_sizeunknown")))
 			end
 		end
 	end)
@@ -1410,7 +1414,7 @@ function PANEL:DoRefresh(trychoose_mdl)
 	if extra and extra.discards then
 		for k, dat in next, extra.discards or {} do
 			local pnl = self.mdllist:AddLine(dat.Name and MDLToUI(dat.Name) or "???")
-			pnl:SetTooltip(dat.error_player or dat.error_vvd or "INVALID MODEL")
+			pnl:SetTooltip(dat.error_player or dat.error_vvd or Loc("outfitter_invalidmdl"))
 			local Paint = pnl.Paint or function() end
 			pnl.Paint = function(pnl, w, h)
 				local r = Paint(pnl, w, h)
