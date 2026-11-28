@@ -187,6 +187,40 @@ do
 	co_steamworks_VoteInfo = co.worker(worker)
 end
 
+local function RebuildNoLua(fd, id, yield)
+	local accu = 0
+
+	local function collect(sz)
+		if sz == true or sz == false then
+			collectgarbage("step", 1000)
+
+			if yield then
+				co.waittick()
+			end
+
+			return
+		end
+
+		accu = accu + (tonumber(sz) or 0)
+
+		if accu > 8388608 then
+			accu = 0
+			collectgarbage("step", 1000)
+
+			if yield then
+				co.waittick()
+			end
+		end
+	end
+
+	local ok, ret, err, err2 = xpcall(gma.rebuild_nolua, debug.traceback, fd, id, false, collect)
+
+	if not ok then
+		return nil, ret
+	end
+
+	return ret, err, err2
+end
 
 function coFetchWS(wsid, skip_maxsize)
 	-- fetch cache ("promise/future") (no double-fetching)
@@ -200,12 +234,12 @@ function coFetchWS(wsid, skip_maxsize)
 				return SYNCWS(wsid, dat, cantmount(wsid, "blocked title"))
 			end
 			local ret = res[wsid] or true
-			
+
 			dbgn(8,"FetchWS","wsid=",wsid,"fetching=",dat,"ret=",ret)
 			return ret
 		elseif istable(dat) then
 			-- become a waiter
-			
+
 			dbgn(8,"FetchWS","wsid=",wsid,"fetching=",dat,"awaiting...")
 			if skip_maxsize then
 				skip_maxsizes[wsid] = true
@@ -347,23 +381,8 @@ function coFetchWS(wsid, skip_maxsize)
 	-- Strip lua files for exploit protection
 	-- TODO: decompression
 	if ShouldStripLuaFromDownloads() and fd then
-		local accu = 0
-		collectgarbage('step', 40000)
-		local ok, ret, err, err2 = xpcall(gma.rebuild_nolua, debug.traceback, fd, wsid, false, function(sz)
-			if sz == true or sz == false then
-				collectgarbage('step', 40000)
-			end
-			accu = accu + (tonumber(sz) or 0)
-			if accu > 1024 * 1024 then
-				accu = 0
-				collectgarbage('step', 20000)
-			end
-		end)
-		dbg("gma.rebuild_nolua", ok, ret, err, err2)
-		if not ok then
-			err = ret
-			ret = nil
-		end
+		local ret, err, err2 = RebuildNoLua(fd, wsid, false)
+		dbg("gma.rebuild_nolua", ret, err, err2)
 		if isstring(ret) then
 			path = ret
 		elseif ret == true then
@@ -993,26 +1012,12 @@ function coFetchGMA(download_info, pl, mdl)
 	end
 
 	if ShouldStripLuaFromDownloads() then
-		local accu = 0
-		collectgarbage('step', 20000)
 		local target_id = sha1:sub(1, 32)
 		local fd = file.Open(path_DATA, 'rb', 'DATA')
 		if not fd then
 			return false, "no file"
 		end
-		local ret, err, err2 = gma.rebuild_nolua(fd, target_id, false, function(sz)
-			if sz == true or sz == false then
-				co.waittick()
-				collectgarbage('step', 40000)
-				co.waittick()
-			end
-			accu = accu + (tonumber(sz) or 0)
-			if accu > 1024 * 1024 then
-				accu = 0
-				collectgarbage('step', 20000)
-				co.waittick()
-			end
-		end)
+		local ret, err, err2 = RebuildNoLua(fd, target_id, true)
 
 		fd:Close()
 

@@ -1,313 +1,480 @@
-local Tag = 'outfitter'
-module(Tag .. '.gma', package.seeall)
+module("outfitter.gma", package.seeall)
 
--- Reads binary strings
-local function readInt(file_meta, count)
-	local bits = file_meta:Read(count)
+local MAX_FILES = 2 ^ 14
+local MAX_REQUIRED_CONTENT = 2 ^ 14
+local MAX_FILE_SIZE = 2 ^ 30
+local MAX_GMA_VERSION = 3
+local COPY_CHUNK = 1024 * 1024
+local MIN_CACHED_SIZE = 10
 
-	local bytes = { string.byte(bits, 1, count) }
+local MOUNT_PREFIX = "data/"
+local CACHE_DIR = "cache/workshop"
+local CACHE_PATTERN = CACHE_DIR .. "/*.nolua.gma.dat"
+local CACHE_FILE_FORMAT = "%s/%s.nolua.gma.dat"
+local DATE_FORMAT = "%y-%m-%d_%H_%M_%S"
+local DEFAULT_DESCRIPTION = "{\"type\":\"model\",\"tags\":[\"fun\"],\"description\":\"description\"}"
+local STRIP_SUFFIXES = {
+	".lua",
+	".dx80.vtx",
+	".sw.vtx",
+	".xbox.vtx",
+}
 
-	local var = 0
+local STRIP_BY_TAIL = {}
 
-	for pos = 0, count - 1 do
-		local mult = 256 ^ pos
-		var = var + bytes[pos + 1] * mult
-	end
+for _, suffix in ipairs(STRIP_SUFFIXES) do
+	local tail = string.sub(suffix, -4)
 
-	if var > 2147483647 then return var - 4294967296 end
+	STRIP_BY_TAIL[tail] = STRIP_BY_TAIL[tail] or {}
+	table.insert(STRIP_BY_TAIL[tail], suffix)
+end
 
-	return var
+local uid = 0
+
+local function read_u32(str, pos)
+	local a, b, c, d = string.byte(str, pos, pos + 3)
+	return a + b * 256 + c * 65536 + d * 16777216
 end
 
 local function parse(gma)
-	if gma:Read(4) ~= "GMAD" then return nil, 'invalid header' end
+	if gma:Read(4) ~= "GMAD" then
+		return nil, "invalid header"
+	end
 
 	local meta = {
 		files = {},
 		fd = gma
 	}
 
-	meta.gma_version = gma:ReadByte() -- TODO: GMA version
-	if (meta.gma_version or math.huge) > 3 then
-		return nil, 'Unsupported gma version: ' .. (meta.gma_version or -1)
+	meta.gma_version = gma:ReadByte()
+
+	if (meta.gma_version or math.huge) > MAX_GMA_VERSION then
+		return nil, "Unsupported gma version: " .. (meta.gma_version or -1)
 	end
-	meta.steamid = { gma:ReadULong(), gma:ReadULong() } -- TODO: steamid
-	meta.timestamp = { gma:ReadULong(), gma:ReadULong() } -- TODO: timestamp
+
+	meta.steamid = { gma:ReadULong(), gma:ReadULong() }
+	meta.timestamp = { gma:ReadULong(), gma:ReadULong() }
+
 	if meta.gma_version > 1 then
-		meta.required_content = {}
-		for i = 1, 2 ^ 14 do
-			if i == 2 ^ 14 - 1 then
+		local required = {}
+		meta.required_content = required
+
+		for i = 1, MAX_REQUIRED_CONTENT + 1 do
+			if i > MAX_REQUIRED_CONTENT then
 				return nil, "corrupted file"
 			end
-			str = gma:ReadString()
-			if str == "" then break end
+
+			local str = gma:ReadString()
+
 			if not str then
-				return nil, 'corrupted file'
+				return nil, "corrupted file"
 			end
-			table.insert(meta.required_content, str)
+
+			if str == "" then
+				break
+			end
+
+			table.insert(required, str)
 		end
 	end
 
 	meta.name = gma:ReadString()
 	meta.description = util.JSONToTable(gma:ReadString())
 	meta.author = gma:ReadString()
-	meta.addon_version = gma:ReadULong() -- TODO: addon version
+	meta.addon_version = gma:ReadULong()
+
 	if not meta.addon_version then
-		return nil, 'corrupted file'
+		return nil, "corrupted file"
 	end
 
-	for n = 1, 2 ^ 14 do
-		if n == 2 ^ 14 - 1 then return nil, 'too many files' end
+	local files = meta.files
+	local data_size = 0
+	local filenum = gma:ReadULong()
 
-		-- filenum, can ignore
-		local filenum = gma:ReadULong()
-		if filenum == 0 then break end
-		if filenum ~= n then
-			return nil, 'corrupted filenum'
+	for n = 1, MAX_FILES + 1 do
+		if filenum == 0 then
+			break
 		end
+
+		if n > MAX_FILES then
+			return nil, "too many files"
+		end
+
+		if filenum ~= n then
+			return nil, "corrupted filenum"
+		end
+
+		-- size, size (high), crc and the next file number
 		local filename = gma:ReadString()
-		local file_meta = {}
-		file_meta.filename = filename
-		file_meta.size = gma:ReadULong()
-		if gma:ReadULong() ~= 0 then return nil, "file too large" end
-		file_meta.crc = gma:ReadULong()
-		--file_meta.fd = gma
-		file_meta.ext = string.GetExtensionFromFilename(filename)
-		if file_meta.size <= 0 then return nil, 'invalid filesize' end
-		if file_meta.size >= (2 ^ 30) - 1 then return nil, 'invalid filesize' end
-		table.insert(meta.files, file_meta)
+		local record = gma:Read(16)
+
+		if not filename or not record or #record ~= 16 then
+			return nil, "corrupted file"
+		end
+
+		local size = read_u32(record, 1)
+
+		if read_u32(record, 5) ~= 0 then
+			return nil, "file too large"
+		end
+
+		if size <= 0 or size >= MAX_FILE_SIZE - 1 then
+			return nil, "invalid filesize"
+		end
+
+		files[n] = {
+			filename = filename,
+			size = size,
+			crc = read_u32(record, 9),
+			offset = data_size,
+		}
+
+		data_size = data_size + size
+		filenum = read_u32(record, 13)
 	end
 
-	for _, file_meta in pairs(meta.files) do
-		file_meta.offset = gma:Tell()
-		gma:Skip(file_meta.size)
-	end
-	--meta.unknown = gma:Read(4)
+	local base = gma:Tell()
 
-	--for k, v in pairs(meta.files) do
-	--	print(string.NiceSize(v.size), v.filename)
-	--end
+	for i = 1, #files do
+		local file_meta = files[i]
+		file_meta.offset = file_meta.offset + base
+	end
 
 	return meta
+end
+
+local function u32(n)
+	return string.char(
+		bit.band(n, 0xFF),
+		bit.band(bit.rshift(n, 8), 0xFF),
+		bit.band(bit.rshift(n, 16), 0xFF),
+		bit.rshift(n, 24)
+	)
+end
+
+local function has_crc(file_meta)
+	return file_meta.crc and file_meta.crc ~= 0
+end
+
+local function read_file(fd, file_meta)
+	fd:Seek(file_meta.offset)
+
+	local data = fd:Read(file_meta.size)
+
+	if not data or #data ~= file_meta.size then
+		return nil, "read failed"
+	end
+
+	if has_crc(file_meta) and tostring(util.CRC(data)) ~= tostring(file_meta.crc) then
+		return false
+	end
+
+	return data
 end
 
 local function verify_files(meta, collect)
 	if collect then
 		collect(true)
 	end
-	for _, file_meta in pairs(meta.files) do
-		local fd = file_meta.fd or meta.fd
-		fd:Seek(file_meta.offset)
 
-		local data = fd:Read(file_meta.size)
-		if not data or #data ~= file_meta.size then
-			return nil, 'read failed'
+	for _, file_meta in ipairs(meta.files) do
+		local data, err = read_file(file_meta.fd or meta.fd, file_meta)
+
+		if data == nil then
+			return nil, err
 		end
 
-		if file_meta.crc and file_meta.crc ~= 0 and tostring(util.CRC(data)) ~= tostring(file_meta.crc) then return false,
-				file_meta end
+		if data == false then
+			return false, file_meta
+		end
 
 		if collect then
-			local datalen = #data
-			data = nil
-			collect(datalen)
+			collect(file_meta.size)
 		end
 	end
+
 	return meta
 end
 
-local function build(meta, gma, collect, no_crc)
-	local pos = 0
-	local function add(n)
-		pos = pos + n
-		--assert(pos==gma:Tell())
-		return pos
-	end
-	gma:Write "GMAD"                      -- GMA Ident
-	add(4)
-	gma:Write(string.char(meta.gma_version)) -- GMA version
-	add(1)
-	gma:WriteULong(meta.steamid[1])       -- SteamID
-	gma:WriteULong(meta.steamid[2])       -- SteamID
-	add(8)
-	gma:WriteULong(meta.timestamp[1])     -- Timestamp
-	gma:WriteULong(meta.timestamp[2])     -- Timestamp
-	add(8)
-	if meta.gma_version > 1 then
-		--TODO: dummy
-		gma:Write('\0') -- Required content
-		add(1)
-	end
-	local name = (meta.name or "") .. '\0'
-	gma:Write(name) -- Name
-	add(#name)
-	local desc = (meta.description and util.TableToJSON(meta.description) or '{"type":"model","tags":["fun"],"description":"description"}') ..
-	'\0'
-	gma:Write(desc) -- Description
-	add(#desc)
-	local author = (meta.author or "") .. '\0'
-	gma:Write(author)               -- Author
-	add(#author)
-	gma:WriteULong(meta.addon_version) -- Addon version
-	add(4)
-	local idx = 0
+local function pack_header(meta)
+	local description = meta.description and util.TableToJSON(meta.description) or DEFAULT_DESCRIPTION
 
+	local parts = {
+		"GMAD",
+		string.char(meta.gma_version),
+		u32(meta.steamid[1]),
+		u32(meta.steamid[2]),
+		u32(meta.timestamp[1]),
+		u32(meta.timestamp[2]),
+	}
+
+	if meta.gma_version > 1 then
+		-- TODO: dummy
+		table.insert(parts, "\0") -- Required content
+	end
+
+	table.insert(parts, (meta.name or "") .. "\0")
+	table.insert(parts, description .. "\0")
+	table.insert(parts, (meta.author or "") .. "\0")
+	table.insert(parts, u32(meta.addon_version))
+
+	for idx, file_meta in ipairs(meta.files) do
+		assert(file_meta.size < MAX_FILE_SIZE)
+
+		table.insert(parts, u32(idx) .. file_meta.filename .. "\0" .. u32(file_meta.size) .. "\0\0\0\0" .. u32(file_meta.crc or 0))
+	end
+
+	table.insert(parts, "\0\0\0\0") -- file number 0 (ends listing)
+
+	return table.concat(parts)
+end
+
+-- Files that sit right after each other in the source are copied as a single run
+local function group_runs(meta, out_pos)
+	local runs = {}
+	local run
+
+	for _, file_meta in ipairs(meta.files) do
+		local fd = file_meta.fd or meta.fd
+		local offset = file_meta.offset
+		local size = file_meta.size
+
+		if run and run.fd == fd and run.offset + run.size == offset then
+			run.size = run.size + size
+		else
+			run = { fd = fd, offset = offset, size = size }
+			table.insert(runs, run)
+		end
+
+		file_meta.offset = out_pos
+		out_pos = out_pos + size
+	end
+
+	return runs, out_pos
+end
+
+local function copy_run(src, dst, offset, size, collect)
+	src:Seek(offset)
+
+	while size > 0 do
+		local n = size < COPY_CHUNK and size or COPY_CHUNK
+		local data = src:Read(n)
+
+		if not data or #data ~= n then
+			return false
+		end
+
+		dst:Write(data)
+		size = size - n
+
+		if collect then
+			collect(n)
+		end
+	end
+
+	return true
+end
+
+local function copy_verified(meta, dst, out_pos, collect)
+	for _, file_meta in ipairs(meta.files) do
+		local data, err = read_file(file_meta.fd or meta.fd, file_meta)
+
+		if data == nil then
+			return nil, err
+		end
+
+		if data == false then
+			return nil, "file corrupted"
+		end
+
+		file_meta.offset = out_pos
+		out_pos = out_pos + file_meta.size
+
+		dst:Write(data)
+
+		if collect then
+			collect(file_meta.size)
+		end
+	end
+
+	return out_pos
+end
+
+local function build(meta, gma, collect, verify_crc)
 	if collect then
 		collect(true)
 	end
 
-	for i, file_meta in pairs(meta.files) do
-		idx = idx + 1
+	local header = pack_header(meta)
+	local out_pos = gma:Tell() + #header
 
-		gma:WriteLong(idx) -- file number
-		add(4)
-		assert(idx == i)
+	gma:Write(header)
 
-		gma:Write(file_meta.filename .. "\0") -- filename
-		add(#file_meta.filename + 1)
+	if verify_crc then
+		local size, err = copy_verified(meta, gma, out_pos, collect)
 
-		assert(file_meta.size < 2 ^ 30)
-
-		gma:WriteULong(file_meta.size) -- file size 1
-		gma:WriteULong(0)        -- file size 2
-		add(8)
-
-		gma:WriteULong(file_meta.crc or 0)
-		add(4)
-	end
-
-	gma:WriteLong(0) -- file number 0 (ends listing)
-	add(4)
-
-	for _, file_meta in pairs(meta.files) do
-		local fd = file_meta.fd or meta.fd
-		fd:Seek(file_meta.offset)
-		local data = fd:Read(file_meta.size)
-		if not data or #data ~= file_meta.size then
-			return nil, 'read failed'
+		if not size then
+			return nil, err
 		end
 
-		if no_crc ~= true and file_meta.crc and file_meta.crc ~= 0 and tostring(util.CRC(data)) ~= tostring(file_meta.crc) then return
-			nil, "file corrupted" end
-		file_meta.offset = gma:Tell()
-		gma:Write(data)
-		add(#data)
+		out_pos = size
+	else
+		local runs, size = group_runs(meta, out_pos)
 
-		if collect then
-			local datalen = #data
-			data = nil
-			collect(datalen)
+		for _, run in ipairs(runs) do
+			if not copy_run(run.fd, gma, run.offset, run.size, collect) then
+				return nil, "read failed"
+			end
 		end
+
+		out_pos = size
 	end
 
 	if collect then
 		collect(false)
 	end
 
-	return gma:Tell()
+	return out_pos
 end
 
-local function strip_lua(meta)
-	for i = #meta.files, 1, -1 do
-		if meta.files[i].ext:lower() == "lua" then
-			table.remove(meta.files, i)
+local function should_strip(filename)
+	local suffixes = STRIP_BY_TAIL[string.lower(string.sub(filename, -4))]
+
+	if not suffixes then
+		return false
+	end
+
+	local name = string.lower(filename)
+
+	for i = 1, #suffixes do
+		local suffix = suffixes[i]
+
+		if string.find(name, suffix, -#suffix, true) then
+			return true
 		end
 	end
 
-	return meta
+	return false
 end
 
-local function skip_if_no_lua(meta)
-	for _, file_meta in pairs(meta.files) do
-		if file_meta.ext:lower() == "lua" then return end
+local function strip_files(meta)
+	local files = meta.files
+	local count = #files
+	local kept = 0
+
+	for i = 1, count do
+		local file_meta = files[i]
+
+		if not should_strip(file_meta.filename) then
+			kept = kept + 1
+			files[kept] = file_meta
+		end
 	end
 
-	meta.ret = true
-	meta.no_lua = true
+	for i = count, kept + 1, -1 do
+		files[i] = nil
+	end
 
-	return true
+	meta.stripped_count = count - kept
+
+	return meta
 end
 
 -- Writes in_fd|parsed_gma_metadata to out_fd while applying a list of transforming processors to it
 --  - processors: { function(gma_metadata) gma_metadata.name="name changed" return gma_metadata end, ... }
 --  - collect (optional): garbage collection callback (cannot be async if using DownloadUGC)
-local function process(in_fd, out_fd, processors, collect)
-	local meta, meta_new, ret, err, err2
+local function process(in_fd, out_fd, processors, collect, verify_crc)
+	local meta, err, err2
 
 	if istable(in_fd) then
 		meta = in_fd
 	else
 		meta, err, err2 = parse(in_fd)
-		if not meta then return nil, err end
+
+		if not meta then
+			return nil, err
+		end
 	end
 
-	meta.eof = in_fd:EndOfFile()
-
-	for _, processor in pairs(processors) do
+	for _, processor in ipairs(processors) do
+		local meta_new
 		meta_new, err, err2 = processor(meta)
-		if not meta_new then return nil, err, err2 end
-		if meta_new == true then break end
+
+		if not meta_new then
+			return nil, err, err2
+		end
+
+		if meta_new == true then
+			break
+		end
+
 		meta = meta_new
 	end
 
-	if meta.error then return nil, meta.error, meta end
-	if meta.ret then return meta end
+	if meta.error then
+		return nil, meta.error, meta
+	end
 
-	ret, err = build(meta, out_fd, collect)
+	if meta.ret then
+		return meta
+	end
 
-	if not ret then
+	local size
+	size, err = build(meta, out_fd, collect, verify_crc)
+
+	if not size then
 		return nil, err
 	end
 
-	meta.write_size = ret
+	meta.write_size = size
 
 	return meta
 end
 
 file.CreateDir("cache")
-file.CreateDir("cache/workshop")
+file.CreateDir(CACHE_DIR)
+
 local function rebuild_nolua_cache_purge(cb)
-	local files = file.Find("cache/workshop/*.nolua.gma.dat", "DATA")
-	for k, v in pairs(files or {}) do
-		local path = ("cache/workshop/%s"):format(v)
+	local files = file.Find(CACHE_PATTERN, "DATA")
+
+	for _, name in ipairs(files or {}) do
+		local path = CACHE_DIR .. "/" .. name
+
 		if not cb or cb(path) ~= true then
-			file.Delete(path, 'DATA')
+			file.Delete(path)
 		end
 	end
 end
 
-
-local uid = 0
-
 -- always_overwrite: overwrite if existing, used for high security
 -- return:
---  - true: no lua found
---  - mount_path (string), new_file  (string): path for MountGMA and whether or not file is just written or likely already mounted
-local function rebuild_nolua(in_fd, id, always_overwrite, collect)
+--  - mount_path (string), new_file (boolean): path for MountGMA and whether or not file is just written or likely already mounted
+local function rebuild_nolua(in_fd, id, always_overwrite, collect, verify_crc)
 	if not id then
 		uid = uid + 1
-		id = os.date("%y-%m-%d_%H_%M_%S") .. '-' .. uid
-		--TODO: crc?
+		id = os.date(DATE_FORMAT) .. "-" .. uid
 	end
 
-	local write_path = ("cache/workshop/%s.nolua.gma.dat"):format(id)
-	local mount_path = ("data/cache/workshop/%s.nolua.gma.dat"):format(id)
-	local new_file = false
-	local out_fd = file.Open(write_path, 'wb', 'DATA')
+	local write_path = string.format(CACHE_FILE_FORMAT, CACHE_DIR, id)
+	local mount_path = MOUNT_PREFIX .. write_path
+
+	local out_fd = file.Open(write_path, "wb", "DATA")
 
 	if not out_fd then
-		if always_overwrite then return nil, 'not writable' end
-
-		if file.Size(write_path, 'DATA') > 10 then
-			-- likely already mounted!f
-			return mount_path, new_file
-		else
-			return nil, 'not writable'
+		if always_overwrite then
+			return nil, "not writable"
 		end
+
+		if file.Size(write_path, "DATA") > MIN_CACHED_SIZE then
+			-- likely already mounted!
+			return mount_path, false
+		end
+
+		return nil, "not writable"
 	end
 
-	--TODO:  {skip_if_no_lua,strip_lua}
-	local ok, meta, err = xpcall(process, debug.traceback, in_fd, out_fd, { strip_lua }, collect)
+	local ok, meta, err = xpcall(process, debug.traceback, in_fd, out_fd, { strip_files }, collect, verify_crc)
+
 	if not ok then
 		err = meta
 		meta = nil
@@ -320,85 +487,13 @@ local function rebuild_nolua(in_fd, id, always_overwrite, collect)
 		return nil, err
 	end
 
-	if meta.no_lua then
-		-- TODO: add support back, for now we want to copy every file even if they have no lua in outfitter
-
-		--dbgn(6,"no lua, deleting",write_path)
-		--file.Delete(write_path)
-		--return true
-	end
-
-	new_file = true
-
-	return mount_path, new_file
+	return mount_path, true
 end
 
 _M.build = build
 _M.parse = parse
+_M.verify_files = verify_files
 _M.process = process
+_M.strip_files = strip_files
 _M.rebuild_nolua = rebuild_nolua
 _M.rebuild_nolua_cache_purge = rebuild_nolua_cache_purge
-
-local TEST = false
-
-if TEST then
-	local process = process
-	print("\n")
-	for _, workshop_id in pairs { 2570101454, 1135026995 } do
-		steamworks.DownloadUGC(workshop_id, function(path, gma_fd)
-			print("\n\n=========", workshop_id, "==========") --local out_fd = file.Open("test_nolua.dat", 'wb', 'DATA')
-
-			--print("process", process(gma_fd, out_fd, {strip_lua}))
-			local parsed = _M.parse(gma_fd)
-			assert(verify_files(parsed))
-			local q = table.Copy(parsed)
-			q.files = nil
-			print("=======parsed=========\n")
-			PrintTable(q)
-			print("================\n")
-
-
-			print("DownloadUGC pre-parse", parsed, parsed.eof, not gma_fd:EndOfFile() and "NOT END OF FILE!!!!!!!!" or "",
-				-(gma_fd:Tell() - gma_fd:Size()))
-			print(("%q"):format(gma_fd:Read(4)))
-			gma_fd:Seek(0)
-			local output_id = nil -- we want a new file every time
-			local nolua_path, err = _M.rebuild_nolua(gma_fd, output_id, true, function(sz)
-				if sz == true then
-					--print("collect start")
-				end
-
-				--local _ = isnumber(sz) and sz > 1000 * 900 and print(string.NiceSize(sz))
-			end)
-			print("rebuild_nolua:", path, err)
-
-			--out_fd:Seek(0)
-			--out_fd:Close()
-
-			print("gma.parse", nolua_path)
-			local testfd = file.Open(nolua_path, 'rb', 'MOD')
-			print("result=")
-			local parsed = _M.parse(testfd)
-			assert(verify_files(parsed))
-			parsed.files = nil
-			print("========postparsed========\n")
-			PrintTable(parsed)
-			print("================\n")
-
-			print("EOF", testfd:EndOfFile())
-			testfd:Seek(0)
-			local parser = gmaparse.Parser(testfd)
-			parser:ParseHeader()
-			print("========gmaparse========\n")
-			PrintTable(parser)
-			print("================\n")
-			for i = 1, 1234 do
-				local fd, err = parser:EnumFiles()
-				if fd == false then
-					break
-				end
-			end
-			testfd:Close()
-		end)
-	end
-end
