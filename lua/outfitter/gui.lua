@@ -1517,7 +1517,7 @@ function PANEL:Init()
 	end
 
 	self.btnMaxim.DoClick = function()
-		self:SetSize(640, 586)
+		self:SetSize(740, 586)
 		self:SetCookie("pmax", '1')
 		had_max = true
 		self:CenterVertical()
