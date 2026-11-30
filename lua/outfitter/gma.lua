@@ -5,6 +5,7 @@ local MAX_REQUIRED_CONTENT = 2 ^ 14
 local MAX_FILE_SIZE = 2 ^ 30
 local MAX_GMA_VERSION = 3
 local COPY_CHUNK = 1024 * 1024
+local READ_AHEAD = 64 * 1024
 local MIN_CACHED_SIZE = 10
 
 local MOUNT_PREFIX = "data/"
@@ -31,13 +32,111 @@ end
 
 local uid = 0
 
-local function read_u32(str, pos)
-	local a, b, c, d = string.byte(str, pos, pos + 3)
+local function new_reader(fd)
+	return {
+		fd = fd,
+		buf = "",
+		pos = 1,
+		offset = fd:Tell(),
+	}
+end
+
+local function fill(reader, need)
+	local avail = #reader.buf - reader.pos + 1
+
+	if avail >= need then
+		return true
+	end
+
+	local parts = { string.sub(reader.buf, reader.pos) }
+
+	reader.offset = reader.offset + reader.pos - 1
+	reader.pos = 1
+
+	while avail < need do
+		local data = reader.fd:Read(READ_AHEAD)
+
+		if not data or data == "" then
+			reader.buf = table.concat(parts)
+
+			return false
+		end
+
+		table.insert(parts, data)
+		avail = avail + #data
+	end
+
+	reader.buf = table.concat(parts)
+
+	return true
+end
+
+local function read_bytes(reader, n)
+	if not fill(reader, n) then
+		return nil
+	end
+
+	local pos = reader.pos
+	reader.pos = pos + n
+
+	return string.sub(reader.buf, pos, pos + n - 1)
+end
+
+local function read_u8(reader)
+	if not fill(reader, 1) then
+		return nil
+	end
+
+	local pos = reader.pos
+	reader.pos = pos + 1
+
+	return string.byte(reader.buf, pos)
+end
+
+local function read_u32(reader)
+	local pos = reader.pos
+
+	if pos + 3 > #reader.buf then
+		if not fill(reader, 4) then
+			return nil
+		end
+
+		pos = reader.pos
+	end
+
+	local a, b, c, d = string.byte(reader.buf, pos, pos + 3)
+	reader.pos = pos + 4
+
 	return a + b * 256 + c * 65536 + d * 16777216
 end
 
+local function read_cstring(reader)
+	local from = reader.pos
+
+	while true do
+		local nul = string.find(reader.buf, "\0", from, true)
+
+		if nul then
+			local str = string.sub(reader.buf, reader.pos, nul - 1)
+			reader.pos = nul + 1
+
+			return str
+		end
+
+		local scanned = #reader.buf - reader.pos + 1
+
+		if not fill(reader, scanned + 1) then
+			return nil
+		end
+
+		from = reader.pos + scanned
+	end
+end
+
 local function parse(gma)
-	if gma:Read(4) ~= "GMAD" then
+	local reader = new_reader(gma)
+
+	if read_bytes(reader, 4) ~= "GMAD" then
 		return nil, "invalid header"
 	end
 
@@ -46,14 +145,23 @@ local function parse(gma)
 		fd = gma
 	}
 
-	meta.gma_version = gma:ReadByte()
+	meta.gma_version = read_u8(reader)
 
 	if (meta.gma_version or math.huge) > MAX_GMA_VERSION then
 		return nil, "Unsupported gma version: " .. (meta.gma_version or -1)
 	end
 
-	meta.steamid = { gma:ReadULong(), gma:ReadULong() }
-	meta.timestamp = { gma:ReadULong(), gma:ReadULong() }
+	local steamid_1 = read_u32(reader)
+	local steamid_2 = read_u32(reader)
+	local timestamp_1 = read_u32(reader)
+	local timestamp_2 = read_u32(reader)
+
+	if not (steamid_1 and steamid_2 and timestamp_1 and timestamp_2) then
+		return nil, "corrupted file"
+	end
+
+	meta.steamid = { steamid_1, steamid_2 }
+	meta.timestamp = { timestamp_1, timestamp_2 }
 
 	if meta.gma_version > 1 then
 		local required = {}
@@ -64,7 +172,7 @@ local function parse(gma)
 				return nil, "corrupted file"
 			end
 
-			local str = gma:ReadString()
+			local str = read_cstring(reader)
 
 			if not str then
 				return nil, "corrupted file"
@@ -78,18 +186,27 @@ local function parse(gma)
 		end
 	end
 
-	meta.name = gma:ReadString()
-	meta.description = util.JSONToTable(gma:ReadString())
-	meta.author = gma:ReadString()
-	meta.addon_version = gma:ReadULong()
+	local name = read_cstring(reader)
+	local description = read_cstring(reader)
+	local author = read_cstring(reader)
+	local addon_version = read_u32(reader)
 
-	if not meta.addon_version then
+	if not (name and description and author and addon_version) then
 		return nil, "corrupted file"
 	end
 
+	meta.name = name
+	meta.description = util.JSONToTable(description)
+	meta.author = author
+	meta.addon_version = addon_version
+
 	local files = meta.files
 	local data_size = 0
-	local filenum = gma:ReadULong()
+	local filenum = read_u32(reader)
+
+	if not filenum then
+		return nil, "corrupted file"
+	end
 
 	for n = 1, MAX_FILES + 1 do
 		if filenum == 0 then
@@ -104,17 +221,17 @@ local function parse(gma)
 			return nil, "corrupted filenum"
 		end
 
-		-- size, size (high), crc and the next file number
-		local filename = gma:ReadString()
-		local record = gma:Read(16)
+		local filename = read_cstring(reader)
+		local size = read_u32(reader)
+		local size_high = read_u32(reader)
+		local crc = read_u32(reader)
+		local next_filenum = read_u32(reader)
 
-		if not filename or not record or #record ~= 16 then
+		if not (filename and size and size_high and crc and next_filenum) then
 			return nil, "corrupted file"
 		end
 
-		local size = read_u32(record, 1)
-
-		if read_u32(record, 5) ~= 0 then
+		if size_high ~= 0 then
 			return nil, "file too large"
 		end
 
@@ -125,15 +242,15 @@ local function parse(gma)
 		files[n] = {
 			filename = filename,
 			size = size,
-			crc = read_u32(record, 9),
+			crc = crc,
 			offset = data_size,
 		}
 
 		data_size = data_size + size
-		filenum = read_u32(record, 13)
+		filenum = next_filenum
 	end
 
-	local base = gma:Tell()
+	local base = reader.offset + reader.pos - 1
 
 	for i = 1, #files do
 		local file_meta = files[i]

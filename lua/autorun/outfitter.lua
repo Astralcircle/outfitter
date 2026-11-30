@@ -111,11 +111,8 @@ if not util.OnLocalPlayer then
 	requireSH 'hookextras'
 end
 
-
-requireSH 'binfuncs'
 requireSH 'co'
 requireSH 'coext'
-requireSH 'fileextras'
 requireSH 'gmaparse'
 requireSH 'imgparse'
 requireSH 'isdormant'
@@ -124,7 +121,6 @@ requireSH 'netobj'
 requireSH 'netqueue'
 requireSH 'playerextras'
 requireSH 'sqlext'
-requireSH 'ubit'
 requireSH 'urlimage'
 
 

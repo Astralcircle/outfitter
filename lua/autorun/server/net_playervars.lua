@@ -28,10 +28,10 @@ end
 
 local function tobytes(magic_len)
 	assert(
-		ubit.band(magic_len, 0x7) == 0,
+		bit.band(magic_len, 0x7) == 0,
 		"bits have not been consumed: " .. magic_len .. " b, " .. (magic_len / 8) .. " B"
 	)
-	assert(ubit.rshift(magic_len, 3) == magic_len / 8)
+	assert(bit.rshift(magic_len, 3) == magic_len / 8)
 	return magic_len / 8
 end
 
